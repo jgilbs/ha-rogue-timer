@@ -25,6 +25,7 @@ _LOGGER = logging.getLogger(__name__)
 DISCONNECT_DELAY = 90  # keep the link up briefly between commands
 INTER_KEY_DELAY = 0.1  # verified on hardware — 16-key macros land cleanly
 # (slower transports like ESPHome proxies only stretch this, which is safe)
+SERVICE_DISCOVERY_ATTEMPTS = 2  # second try runs with the GATT cache cleared
 
 
 class RogueTimerClient:
@@ -58,21 +59,49 @@ class RogueTimerClient:
             if self._client is not None and self._client.is_connected:
                 self._reset_disconnect_timer()
                 return self._client
+            self._client = await self._connect()
+            self._reset_disconnect_timer()
+            return self._client
+
+    async def _connect(self) -> BleakClientWithServiceCache:
+        """Connect, and make sure the keypress characteristic is there.
+
+        The Bluetooth stack can cache an incomplete service list. Every
+        reconnect then reuses it and every write fails with "Characteristic
+        ... was not found" until HA restarts, so drop the cache and retry.
+        """
+        for attempt in range(1, SERVICE_DISCOVERY_ATTEMPTS + 1):
             _LOGGER.debug("%s: connecting", self.name)
-            self._client = await establish_connection(
+            client = await establish_connection(
                 BleakClientWithServiceCache,
                 self._ble_device,
                 self.name,
                 disconnected_callback=self._on_disconnect,
                 max_attempts=CONNECT_ATTEMPTS,
-                use_services_cache=True,
+                use_services_cache=attempt == 1,
             )
-            self._reset_disconnect_timer()
-            return self._client
+            if client.services.get_characteristic(WRITE_CHAR_UUID) is not None:
+                return client
+            _LOGGER.debug(
+                "%s: %s missing from the service list (attempt %d), clearing cache",
+                self.name,
+                WRITE_CHAR_UUID,
+                attempt,
+            )
+            try:
+                await client.clear_cache()
+            finally:
+                await client.disconnect()
+        raise BleakError(
+            f"{self.name}: characteristic {WRITE_CHAR_UUID} not found, "
+            "even after clearing the service cache"
+        )
 
-    def _on_disconnect(self, _client: BleakClientWithServiceCache) -> None:
+    def _on_disconnect(self, client: BleakClientWithServiceCache) -> None:
         _LOGGER.debug("%s: disconnected", self.name)
-        self._client = None
+        # A late callback from a dropped connection must not clear a newer one.
+        if client is self._client:
+            self._client = None
 
     def _reset_disconnect_timer(self) -> None:
         if self._disconnect_timer:
